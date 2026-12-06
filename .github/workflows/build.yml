@@ -1,0 +1,99 @@
+name: Build Rokkie
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $v = (Select-String -Path rokkie/__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $v"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Draw icon (Material trash can)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tools/make_icon.py
+
+      - name: Version resource
+        run: python tools/make_version.py "${{ steps.ver.outputs.version }}"
+
+      - name: Build with PyInstaller
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name Rokkie
+          --icon assets/rokkie.ico
+          --version-file build/version_info.txt
+          --exclude-module tkinter
+          rokkie_main.py
+
+      - name: Self-test of the built app
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\Rokkie\Rokkie.exe" -ArgumentList "--selftest" -Wait -PassThru
+          $log = Join-Path $env:TEMP "rokkie_selftest.txt"
+          if (Test-Path $log) { Get-Content $log }
+          if ($p.ExitCode -ne 0) { throw "Self-test failed, exit code $($p.ExitCode)" }
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\rokkie.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\Rokkie\* -DestinationPath "Rokkie-${{ steps.ver.outputs.version }}-portable.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rokkie-Setup
+          path: installer_out/*.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Rokkie-Portable
+          path: Rokkie-*-portable.zip
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            installer_out/*.exe
+            Rokkie-*-portable.zip
+          generate_release_notes: true
